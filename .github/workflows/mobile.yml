@@ -76,6 +76,11 @@ on:
       - "docs/**"
       - "scripts/readme/**"
   workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the APK with the repository's key
+        type: boolean
+        default: false
 
 # Keyed by the calling workflow too, so a call from a release never shares
 # a group with a pull request's run. A pull request's run is superseded by
