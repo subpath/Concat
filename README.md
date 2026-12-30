@@ -1,3 +1,10 @@
+> [!WARNING]
+> **This is a personal fork of [jub0t/concat](https://github.com/jub0t/concat).** It is the same editor, with a better Russian model for auto-captions: [GigaAM v3](https://huggingface.co/ai-sage/GigaAM-v3) (MIT).
+>
+> I made it for my own use and I don't intend to maintain it for a wider audience. There is no support and no promise of updates. For the real app, go to the [original project](https://github.com/jub0t/concat).
+>
+> To use the model, pick **GigaAM v3 (Russian)** in the captions model list and download it (about 226 MB). It only hears Russian. This fork also turns on the Parakeet model on Android. So far I tested GigaAM on macOS, not on a phone.
+
 <p align="center">
   <img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/concat-mark-dark.png" alt="Concat" width="100" />
 </p>

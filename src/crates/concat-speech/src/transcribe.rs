@@ -1017,6 +1017,7 @@ impl Transcriber {
                     downloaded: dir.join(format!("ggml-{}.bin", model.id)).is_file(),
                 })
                 .chain(fast_model_status(dirs))
+                .chain(russian_model_status(dirs))
                 .collect(),
         })
     }
@@ -1037,6 +1038,10 @@ impl Transcriber {
         #[cfg(feature = "parakeet")]
         if id == crate::parakeet::ID {
             return crate::parakeet::download(dirs, job.cancel_flag(), &mut progress);
+        }
+        #[cfg(feature = "parakeet")]
+        if id == crate::parakeet::gigaam::ID {
+            return crate::parakeet::gigaam::download(dirs, job.cancel_flag(), &mut progress);
         }
         let destination = model_file(dirs, id)?;
         if destination.is_file() {
@@ -1076,6 +1081,10 @@ impl Transcriber {
         if id == crate::parakeet::ID {
             return Some(crate::parakeet::sources());
         }
+        #[cfg(feature = "parakeet")]
+        if id == crate::parakeet::gigaam::ID {
+            return Some(crate::parakeet::gigaam::sources());
+        }
         known(id)?;
         let file = model_archive(id);
         let sources = concat_host::models::sources(&file, &model_upstream(id));
@@ -1095,6 +1104,13 @@ impl Transcriber {
                 return Err("a transcription is running - wait for it or cancel it first".into());
             }
             return crate::parakeet::delete(dirs);
+        }
+        #[cfg(feature = "parakeet")]
+        if id == crate::parakeet::gigaam::ID {
+            if self.gate.is_busy() {
+                return Err("a transcription is running - wait for it or cancel it first".into());
+            }
+            return crate::parakeet::gigaam::delete(dirs);
         }
         let file = model_file(dirs, id)?;
         let mut loaded = self.model.try_lock().map_err(|_| {
@@ -1145,7 +1161,7 @@ impl Transcriber {
         // to whisper; see `fast_hears`.
         let fast_chosen = is_fast(&request.model_id);
         if fast_chosen {
-            if !fast_installed(dirs) {
+            if !fast_installed(dirs, &request.model_id) {
                 return Err(
                     "the fast captions model is not downloaded - see Settings > Transcriber".into(),
                 );
@@ -1229,6 +1245,8 @@ impl Transcriber {
         let mut language: Option<&'static str> = if !fast_chosen && english_only(&request.model_id)
         {
             Some("en")
+        } else if russian_only(&request.model_id) {
+            Some("ru")
         } else {
             asked
         };
@@ -1255,9 +1273,9 @@ impl Transcriber {
             }
         }
 
-        if fast_hears(dirs, fast_chosen, language) {
+        if let Some(id) = fast_hears(dirs, &request.model_id, language) {
             drop(loaded);
-            return run_fast(dirs, &reel, &speech, language, &cancel, &mut progress);
+            return run_fast(dirs, id, &reel, &speech, language, &cancel, &mut progress);
         }
 
         let whisper_id = if fast_chosen {
@@ -1533,11 +1551,11 @@ fn language_name(code: Option<&str>) -> &'static str {
         .map_or("this language", |(_, name)| name)
 }
 
-/// Whether model `id` is the fast model.
+/// Whether model `id` runs on ONNX Runtime and not on whisper.
 fn is_fast(id: &str) -> bool {
     #[cfg(feature = "parakeet")]
     {
-        id == crate::parakeet::ID
+        id == crate::parakeet::ID || russian_only(id)
     }
     #[cfg(not(feature = "parakeet"))]
     {
@@ -1546,32 +1564,55 @@ fn is_fast(id: &str) -> bool {
     }
 }
 
-/// Whether the fast model is on disk.
-fn fast_installed(dirs: &AppDirs) -> bool {
+/// Whether model `id` hears only Russian: its language is not a choice.
+fn russian_only(id: &str) -> bool {
     #[cfg(feature = "parakeet")]
     {
-        crate::parakeet::installed(dirs)
+        id == crate::parakeet::gigaam::ID
     }
     #[cfg(not(feature = "parakeet"))]
     {
-        let _ = dirs;
+        let _ = id;
         false
     }
 }
 
-/// Whether the fast model hears this run: it is on disk, and the language
-/// is one it hears - or, with none known, it was the model chosen. It is
-/// many times faster than whisper and times every word, so it hears every
-/// language it can, whichever model was chosen; whisper hears the rest.
-fn fast_hears(dirs: &AppDirs, fast_chosen: bool, language: Option<&str>) -> bool {
+/// Whether the fast model `id` is on disk.
+fn fast_installed(dirs: &AppDirs, id: &str) -> bool {
     #[cfg(feature = "parakeet")]
     {
-        fast_installed(dirs) && language.map_or(fast_chosen, crate::parakeet::covers)
+        if russian_only(id) {
+            crate::parakeet::gigaam::installed(dirs)
+        } else {
+            crate::parakeet::installed(dirs)
+        }
     }
     #[cfg(not(feature = "parakeet"))]
     {
-        let _ = (dirs, fast_chosen, language);
+        let _ = (dirs, id);
         false
+    }
+}
+
+/// The ONNX model that hears this run, if one does. GigaAM hears a run it
+/// was chosen for. Parakeet, on disk, hears every language it can,
+/// whichever model was chosen, being many times faster than whisper and
+/// timing every word - or, with no language known, when it was chosen.
+/// Whisper hears the rest.
+fn fast_hears(dirs: &AppDirs, chosen: &str, language: Option<&str>) -> Option<&'static str> {
+    #[cfg(feature = "parakeet")]
+    {
+        use crate::parakeet::{self, gigaam};
+        if chosen == gigaam::ID {
+            return gigaam::installed(dirs).then_some(gigaam::ID);
+        }
+        (parakeet::installed(dirs) && language.map_or(chosen == parakeet::ID, parakeet::covers))
+            .then_some(parakeet::ID)
+    }
+    #[cfg(not(feature = "parakeet"))]
+    {
+        let _ = (dirs, chosen, language);
+        None
     }
 }
 
@@ -1583,8 +1624,8 @@ fn fast_hears(dirs: &AppDirs, fast_chosen: bool, language: Option<&str>) -> bool
 pub fn hearing(dirs: &AppDirs, model: &str, language: Option<&str>) -> (String, bool) {
     let language = language.filter(|code| !code.is_empty() && *code != "auto");
     #[cfg(feature = "parakeet")]
-    if fast_hears(dirs, is_fast(model), language) {
-        return (crate::parakeet::ID.to_owned(), true);
+    if let Some(id) = fast_hears(dirs, model, language) {
+        return (id.to_owned(), true);
     }
     let _ = (dirs, language);
     (model.to_owned(), false)
@@ -1611,6 +1652,27 @@ fn fast_model_status(dirs: &AppDirs) -> Option<ModelStatus> {
     }
 }
 
+/// GigaAM's row in Settings, where the build has it.
+fn russian_model_status(dirs: &AppDirs) -> Option<ModelStatus> {
+    #[cfg(feature = "parakeet")]
+    {
+        use crate::parakeet::gigaam;
+        Some(ModelStatus {
+            id: gigaam::ID.to_owned(),
+            label: "GigaAM v3 (Russian)".to_owned(),
+            blurb: "Russian only, with punctuation, every word timed.".to_owned(),
+            english_only: false,
+            size_bytes: gigaam::BYTES,
+            downloaded: gigaam::installed(dirs),
+        })
+    }
+    #[cfg(not(feature = "parakeet"))]
+    {
+        let _ = dirs;
+        None
+    }
+}
+
 /// The fast model over `reel`: its words timed in the sound, those heard
 /// in the quiet before a stretch of `speech` moved on to where it begins
 /// ([`settle`](crate::words::settle)), laid into captions. Progress is the share of the speech heard - seconds of it
@@ -1619,13 +1681,19 @@ fn fast_model_status(dirs: &AppDirs) -> Option<ModelStatus> {
 #[cfg(feature = "parakeet")]
 fn run_fast(
     dirs: &AppDirs,
+    id: &str,
     reel: &SpeechReel<'_>,
     speech: &[(f64, f64)],
     language: Option<&str>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(JobStage),
 ) -> Result<Vec<Segment>, Halt> {
-    let mut model = crate::parakeet::Parakeet::open(dirs, &mut || progress(JobStage::Loading))?;
+    let mut loading = || progress(JobStage::Loading);
+    let mut model: Box<dyn Recogniser> = if russian_only(id) {
+        Box::new(crate::parakeet::gigaam::GigaAm::open(dirs, &mut loading)?)
+    } else {
+        Box::new(crate::parakeet::Parakeet::open(dirs, &mut loading)?)
+    };
     let total = reel.seconds().max(1e-6);
     let share = |seconds: f64| (seconds / total).clamp(0.0, 1.0) as f32;
     progress(JobStage::Working {
@@ -1659,6 +1727,7 @@ fn run_fast(
 #[cfg(not(feature = "parakeet"))]
 fn run_fast(
     _dirs: &AppDirs,
+    _id: &str,
     _reel: &SpeechReel<'_>,
     _speech: &[(f64, f64)],
     _language: Option<&str>,
@@ -2219,7 +2288,7 @@ mod tests {
         let status = Transcriber::status(&AppDirs::under(&scratch)).expect("status");
         assert_eq!(
             status.models.len(),
-            KNOWN_MODELS.len() + usize::from(cfg!(feature = "parakeet"))
+            KNOWN_MODELS.len() + 2 * usize::from(cfg!(feature = "parakeet"))
         );
         assert!(status.models.iter().all(|model| !model.downloaded));
         let _ = std::fs::remove_dir_all(&scratch);

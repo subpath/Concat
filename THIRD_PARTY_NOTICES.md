@@ -68,6 +68,13 @@ Concat bundles two models:
   song's beats and downbeats. The licence text is in
   `src/crates/concat-speech/assets/beat-this/`.
 
+## GigaAM v3
+
+Russian captions can use Sber's GigaAM v3 (https://huggingface.co/ai-sage/GigaAM-v3,
+MIT), as the int8 ONNX export at
+https://huggingface.co/istupakov/gigaam-v3-onnx. It is downloaded on demand and
+not bundled.
+
 ## Parakeet TDT 0.6B v3
 
 The fast captions model, for English and 24 other European languages, is

@@ -39,6 +39,8 @@ use concat_infer::ort::value::{Tensor, TensorRef};
 use concat_infer::{Model, Options};
 use realfft::RealFftPlanner;
 
+pub mod gigaam;
+
 use crate::DownloadProgress;
 use crate::words::{Recogniser, Word};
 
@@ -114,8 +116,11 @@ pub fn folder(dirs: &AppDirs) -> PathBuf {
 
 /// Whether every file is on disk, whole.
 pub fn installed(dirs: &AppDirs) -> bool {
-    let dir = folder(dirs);
-    FILES.iter().all(|file| {
+    all_on_disk(FILES, &folder(dirs))
+}
+
+fn all_on_disk(files: &[KnownModel], dir: &Path) -> bool {
+    files.iter().all(|file| {
         std::fs::metadata(dir.join(file.local)).is_ok_and(|meta| meta.len() == file.bytes)
     })
 }
@@ -123,7 +128,11 @@ pub fn installed(dirs: &AppDirs) -> bool {
 /// The first file's name and addresses, for a person who fetches it in
 /// their browser; see [`crate::Transcriber::model_sources`].
 pub fn sources() -> (String, Vec<String>) {
-    let file = &FILES[FILES.len() - 1];
+    sources_of(FILES)
+}
+
+fn sources_of(files: &[KnownModel]) -> (String, Vec<String>) {
+    let file = &files[files.len() - 1];
     (
         file.id.to_owned(),
         concat_host::models::sources(file.id, file.upstream),
@@ -138,12 +147,22 @@ pub fn download(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), Halt> {
+    fetch_all(FILES, &folder(dirs), ID, BYTES, cancel, progress)
+}
+
+fn fetch_all(
+    files: &[KnownModel],
+    dir: &Path,
+    id: &str,
+    bytes: u64,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<(), Halt> {
     concat_vision::runtime::ready()?;
-    let dir = folder(dirs);
-    std::fs::create_dir_all(&dir)
+    std::fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let mut before: u64 = 0;
-    for file in FILES {
+    for file in files {
         let target = dir.join(file.local);
         if std::fs::metadata(&target).is_ok_and(|meta| meta.len() == file.bytes) {
             before += file.bytes;
@@ -155,15 +174,15 @@ pub fn download(
             file.id,
             file.upstream,
             &partial,
-            ID,
+            id,
             file.bytes,
             file.sha256,
             cancel,
             &mut |report: DownloadProgress| {
                 progress(DownloadProgress {
-                    id: ID.to_owned(),
+                    id: id.to_owned(),
                     received: so_far + report.received.min(file.bytes),
-                    total: BYTES,
+                    total: bytes,
                     unpacking: false,
                     done: false,
                 });
@@ -177,9 +196,9 @@ pub fn download(
         }
     }
     progress(DownloadProgress {
-        id: ID.to_owned(),
-        received: BYTES,
-        total: BYTES,
+        id: id.to_owned(),
+        received: bytes,
+        total: bytes,
         unpacking: false,
         done: true,
     });
@@ -188,9 +207,12 @@ pub fn download(
 
 /// Removes the model's files, closing it first where it is open.
 pub fn delete(dirs: &AppDirs) -> Result<(), String> {
-    let dir = folder(dirs);
-    concat_infer::forget(&dir);
-    std::fs::remove_dir_all(&dir)
+    remove(&folder(dirs))
+}
+
+fn remove(dir: &Path) -> Result<(), String> {
+    concat_infer::forget(dir);
+    std::fs::remove_dir_all(dir)
         .map_err(|error| format!("could not remove {}: {error}", dir.display()))
 }
 
@@ -514,6 +536,11 @@ fn special(piece: &str) -> bool {
 /// was known. A word's confidence is the geometric mean of its tokens'
 /// probabilities. `offset` is added to every time.
 pub fn words_of(tokens: &[Token], vocab: &[String], offset: f64) -> Vec<Word> {
+    words_at(tokens, vocab, offset, FRAME_SECONDS)
+}
+
+/// [`words_of`] for an encoder that gives a frame every `seconds`.
+fn words_at(tokens: &[Token], vocab: &[String], offset: f64, seconds: f64) -> Vec<Word> {
     struct Building {
         text: String,
         first: usize,
@@ -559,8 +586,8 @@ pub fn words_of(tokens: &[Token], vocab: &[String], offset: f64) -> Vec<Word> {
                 last = last.min(next.max(word.first + 1));
             }
             Word {
-                start: offset + (word.first as f64 + 0.5) * FRAME_SECONDS,
-                end: offset + (last as f64 + 0.5) * FRAME_SECONDS,
+                start: offset + (word.first as f64 + 0.5) * seconds,
+                end: offset + (last as f64 + 0.5) * seconds,
                 text: word.text.trim().to_owned(),
                 confidence: (word.log_prob / word.count as f32).exp().clamp(0.0, 1.0),
                 keyword: false,
@@ -743,41 +770,50 @@ impl Parakeet {
     /// The encoder's frames for one window: `(frames, count, dim)`.
     fn encode(&mut self, pcm: &[f32]) -> Result<(Vec<f32>, usize, usize), String> {
         let (features, count) = self.mel.features(pcm);
-        let (dims, data) = lock(&self.encoder)?.run(|session| {
-            let fail = |error: concat_infer::ort::Error| format!("captions: encoder: {error}");
-            let outputs = session
-                .run(concat_infer::ort::inputs![
-                    TensorRef::from_array_view(([1usize, MELS, count], features.as_slice()))
-                        .map_err(fail)?,
-                    Tensor::from_array(([1usize], vec![count as i64])).map_err(fail)?,
-                ])
-                .map_err(fail)?;
-            let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(fail)?;
-            let length = outputs[1]
-                .try_extract_tensor::<i64>()
-                .map(|(_, length)| length.first().copied().unwrap_or(0))
-                .unwrap_or(i64::MAX);
-            let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
-            let mut dims = dims;
-            if dims.len() == 3 {
-                dims[2] = dims[2].min(length.max(0) as usize);
-            }
-            Ok((dims, data.to_vec()))
-        })?;
-        let [_, dim, count] = dims[..] else {
-            return Err(format!("captions: the encoder answered in shape {dims:?}"));
-        };
-        // `[1, dim, frames]` to a frame at a time. The stride is the
-        // tensor's own frame count, which `count` may be under.
-        let stride = data.len() / dim.max(1);
-        let mut frames = vec![0.0; dim * count];
-        for t in 0..count {
-            for d in 0..dim {
-                frames[t * dim + d] = data[d * stride + t];
-            }
-        }
-        Ok((frames, count, dim))
+        encode(&self.encoder, &features, MELS, count)
     }
+}
+
+/// Runs a transducer's encoder over `features`, `mels` rows of `count`.
+fn encode(
+    encoder: &concat_infer::Shared,
+    features: &[f32],
+    mels: usize,
+    count: usize,
+) -> Result<(Vec<f32>, usize, usize), String> {
+    let (dims, data) = lock(encoder)?.run(|session| {
+        let fail = |error: concat_infer::ort::Error| format!("captions: encoder: {error}");
+        let outputs = session
+            .run(concat_infer::ort::inputs![
+                TensorRef::from_array_view(([1usize, mels, count], features)).map_err(fail)?,
+                Tensor::from_array(([1usize], vec![count as i64])).map_err(fail)?,
+            ])
+            .map_err(fail)?;
+        let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(fail)?;
+        let length = outputs[1]
+            .try_extract_tensor::<i64>()
+            .map(|(_, length)| length.first().copied().unwrap_or(0))
+            .unwrap_or(i64::MAX);
+        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+        let mut dims = dims;
+        if dims.len() == 3 {
+            dims[2] = dims[2].min(length.max(0) as usize);
+        }
+        Ok((dims, data.to_vec()))
+    })?;
+    let [_, dim, count] = dims[..] else {
+        return Err(format!("captions: the encoder answered in shape {dims:?}"));
+    };
+    // `[1, dim, frames]` to a frame at a time. The stride is the
+    // tensor's own frame count, which `count` may be under.
+    let stride = data.len() / dim.max(1);
+    let mut frames = vec![0.0; dim * count];
+    for t in 0..count {
+        for d in 0..dim {
+            frames[t * dim + d] = data[d * stride + t];
+        }
+    }
+    Ok((frames, count, dim))
 }
 
 /// Seconds of silence laid after each window: the last word's frames need
